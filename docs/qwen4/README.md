@@ -194,8 +194,9 @@ For multiple questions or edits that change a long suffix, start the IQ3_XXS pre
 `TINTERO_QWEN4_PREFIX_FORK=1 ./tintero.sh --config docs/qwen4/native-iq3-xxs.json`.
 When two prompts diverge, the engine moves the chunk checkpoint to the last complete chunk they share. A third request can reuse that checkpoint if it shares those tokens. The prompt-end checkpoint still handles exact repeats and extensions from an aligned end. Leave this option off for mostly append-only traffic, since the first extension after a fork can replay a longer partial conversation.
 
-The IQ3_XXS coding preset enables `TINTERO_QWEN4_PREFIX_BRANCH=1` with
-`TINTERO_QWEN4_PREFIX_WINDOWS=3`. When a file changes, the engine can keep the last complete chunk before the
+The IQ3_XXS and Q4_K_S general presets and the IQ3_XXS coding preset enable
+`TINTERO_QWEN4_PREFIX_BRANCH=1` with `TINTERO_QWEN4_PREFIX_WINDOWS=3` and
+`TINTERO_QWEN4_PREFIX_SPREAD=1`. When a file changes, the engine can keep the last complete chunk before the
 change in an unused host slot. A subsequent change at the same spot can resume there. The final chunk checkpoint
 stays available for a later append. The extra checkpoint uses the same RAM budget as regular windows and never
 evicts a planned window on capture. A full window budget, a pending system snapshot or the explicit fork policy
@@ -228,7 +229,7 @@ A separate ABBA run used the IQ3_XXS preset with its standard eviction and draft
 
 Set `TINTERO_QWEN4_PREFIX_WINDOWS=4` with prefix caching to save the four most recent prefill window boundaries in host RAM. An edit can resume at the latest retained boundary whose tokens still match. The engine keeps only the state needed to continue reading, including recurrent layers and MTP. It reuses the live KV rows on the GPU. An exact repeat still uses the saved prompt logits.
 
-This option defaults to zero. It applies to single-request text inference without live LoRA or DFlash2. The limit is a count from 0 to 16. With the IQ3_XXS preset, each point needs about 64 MiB of RAM. A 130,048-token prompt with 8,192-token windows and a limit of 16 stores 15 points, about 962 MiB. Short prompts within one window need none. For edits before the earliest retained boundary, expect a full read. Saving the states can add time to that first read.
+The engine default is zero; the shipped IQ3_XXS and Q4_K_S general presets and the IQ3_XXS coding preset set it to 3 with branch and spread enabled, so an edit inside a long prompt resumes from a retained boundary instead of rereading the whole prompt. Set `TINTERO_QWEN4_PREFIX_WINDOWS=0` in the preset to opt out. It applies to single-request text inference without live LoRA or DFlash2. The limit is a count from 0 to 16. With the IQ3_XXS preset, each point needs about 64 MiB of RAM. A 130,048-token prompt with 8,192-token windows and a limit of 16 stores 15 points, about 962 MiB. Short prompts within one window need none. For edits before the earliest retained boundary, expect a full read. Saving the states can add time to that first read.
 
 To compare successive edits, `--workspace-tokens` renders a tool result with three Rust files at 10%, 50% and 90% depth. It changes one constant per request and checks the final JSON values as well as token parity. The serial reference disables window and fork checkpoints.
 
