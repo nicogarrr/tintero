@@ -28,6 +28,21 @@ def run(name, cmd, timeout=5400, cwd=None):
 
 run("gpu", "date -Is; nvidia-smi --query-gpu=name,memory.total,driver_version,compute_cap --format=csv; nproc; free -g | head -2")
 
+# Toolchain first: fresh VMs may lack ninja/g++/cmake (cierre build failed).
+run("toolchain",
+    "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "
+    "ninja-build g++ cmake ccache >/dev/null 2>&1; pip install -q ninja cmake; "
+    "which ninja g++ cmake gcc; ninja --version; g++ --version | head -1",
+    timeout=900)
+
+# 0) Cierre completo (chunk/K8V4/batch/Qwen3.8/preset/prefix-windows)
+run("stage0_cierre",
+    "curl -sL https://raw.githubusercontent.com/nicogarrr/tintero/muse/cierre-full/cierre_full_l4.py "
+    "-o /content/cierre_full_l4.py && python3 /content/cierre_full_l4.py 2>&1 | tee /content/cierre-full.log; "
+    "grep -E 'BUILD_EXISTS|PREFIX_WINDOWS_VERDICT|CIERRE2_DONE' /content/cierre-full.log",
+    timeout=9000)
+print("G4Q_STAGE0_DONE", flush=True)
+
 # 1) Tintero Blackwell: bench existente del fork (Qwen4 IQ3 + Q4_K_M 128K, MTP)
 run("stage1_tintero",
     "curl -sL https://raw.githubusercontent.com/nicogarrr/tintero/muse/cierre-full/g4_a100_bench.py "
