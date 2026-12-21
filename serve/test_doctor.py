@@ -490,6 +490,34 @@ class DoctorContextAndPromptTests(unittest.TestCase):
             self.assertGreater(actual, 300)
 
 
+class DoctorSafeRuntimeEnvTests(unittest.TestCase):
+    def test_ik2_performance_knobs_are_reported_and_secrets_are_not(self):
+        # Every key below is a real engine knob (docs/SETTINGS.md, presets); doctor
+        # reports must carry them or two runs with different kernels look identical.
+        env = {
+            "IK2_BLACKWELL_NVFP4": "1",
+            "IK2_GROUP_MMA": "3",
+            "IK2_DRAFT_WIDTH": "8",
+            "IK2_DRAFT_ADAPT": "0",
+            "IK2_DFLASH2_QUANT": "q8",
+            "IK2_DFLASH2_SAMPLE": "prob",
+            "IK2_BATCH_GROUP_MOE": "2",
+            "IK2_ATTN_MMA": "3",
+            "IK2_BLOCK": "1",
+            "IK2_FAST_LOAD": "1",
+            # Not allowlisted: must never reach a shared report.
+            "IK2_MODEL_PATH": "/home/someone/models/secret.gguf",
+            "OPENAI_API_KEY": "sk-not-a-real-key",
+            "IK2_KV": "",  # empty values are dropped, not reported as set
+        }
+        out = D.safe_runtime_env(env)
+        self.assertEqual(out, {k: v for k, v in env.items()
+                               if k.startswith("IK2_") and k != "IK2_MODEL_PATH" and v})
+        self.assertTrue(set(out) <= D.SAFE_RUNTIME_ENV_KEYS)
+        self.assertEqual(D.safe_runtime_env(None), {})
+        self.assertEqual(D.safe_runtime_env("not-a-dict"), {})
+
+
 class DoctorBuildVersionTests(unittest.TestCase):
     def test_version_from_metrics_prefers_the_new_key_and_reads_the_old(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(D, "MAYA_VERSION", None):
