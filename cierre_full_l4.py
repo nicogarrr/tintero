@@ -16,9 +16,9 @@ def sampler():
             pass
         time.sleep(0.5)
 
-def run(name, cmd, env=None, timeout=1800, cwd=ROOT):
+def run(name, cmd, env=None, timeout=1800, cwd=ROOT, tail=5000):
     print(f"\n=== CELL {name} ===", flush=True)
-    print("+", " ".join(cmd), flush=True)
+    print("+", " ".join(map(str, cmd)), flush=True)
     peak["mib"] = 0
     t0 = time.time()
     try:
@@ -29,22 +29,39 @@ def run(name, cmd, env=None, timeout=1800, cwd=ROOT):
         rc = -9
         out = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
         err = "TIMEOUT"
+    except Exception as e:  # missing binary/cwd/etc: record, never abort the rest
+        rc, out, err = -8, "", f"RUN_ERROR {e!r}"
     el = time.time() - t0
-    print(out[-5000:], flush=True)
+    print(out[-tail:], flush=True)
     print("STDERR_TAIL:", err[-2500:], flush=True)
     print(f"CELL {name} rc={rc} elapsed_s={el:.0f} vram_peak_mib={peak['mib']}", flush=True)
     summary[name] = {"rc": rc, "elapsed_s": round(el), "vram_peak_mib": peak["mib"],
                      "stdout_tail": out[-5000:], "stderr_tail": err[-1500:]}
     return rc, out, err
 
+def section(name, fn):
+    """Run one section; any failure is recorded and later sections still run."""
+    try:
+        return fn()
+    except Exception as e:
+        summary[f"{name}_error"] = repr(e)
+        print(f"SECTION {name} ERROR {e!r} (continuing)", flush=True)
+        return None
+
+def skip(name, reason):
+    summary[name] = {"rc": -7, "skipped": reason}
+    print(f"CELL {name} SKIPPED: {reason}", flush=True)
+
 th = threading.Thread(target=sampler, daemon=True); th.start()
 
 # --- setup: upstream main 6507fcb (with #249), Qwen4 IQ3 only ---
 run("gpu", ["nvidia-smi", "--query-gpu=name,memory.total,driver_version,compute_cap",
             "--format=csv"], cwd="/content", timeout=60)
-if not os.path.isdir(ROOT):
+if not os.path.isdir(f"{ROOT}/.git"):
     run("clone", ["git", "clone", "--quiet", "https://github.com/GodGMN/tintero.git", ROOT],
         cwd="/content", timeout=600)
+else:  # leftovers from a previous run (e.g. doctor cherry-pick) must not block checkout
+    run("reset_dirty", ["git", "reset", "--hard", "--quiet"], timeout=120)
 run("checkout", ["git", "checkout", "--quiet", "6507fcb86cc20f6a176b0fbfa422681dcd79008a"], timeout=120)
 run("pip", [sys.executable, "-m", "pip", "install", "-q", "huggingface_hub", "jinja2", "numpy"],
     cwd="/content", timeout=300)
@@ -57,16 +74,22 @@ def dl():
         ("ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"),
         ("axteam/Qwen3.8-27B-GGUF", "Qwen3.8-27B-Q4_K_M.gguf"),
     ]
+    errs = {}
     def one(repo, fn):
-        p = hf_hub_download(repo, fn, local_dir=f"{ROOT}/models")
-        print("DL", fn, os.path.getsize(p), flush=True)
+        try:
+            p = hf_hub_download(repo, fn, local_dir=f"{ROOT}/models")
+            print("DL", fn, os.path.getsize(p), flush=True)
+        except Exception as e:
+            errs[fn] = repr(e)
+            print("DL_ERROR", fn, repr(e), flush=True)
     ts = [threading.Thread(target=one, args=j) for j in jobs]
     [t.start() for t in ts]; [t.join() for t in ts]
+    summary["download_errors"] = errs
     link = f"{ROOT}/models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf"
-    if not os.path.exists(link):
+    if not os.path.exists(link) and os.path.exists(f"{ROOT}/models/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"):
         os.symlink("ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf", link)
 
-t0 = time.time(); dl(); print(f"downloads_s={time.time()-t0:.0f}", flush=True)
+t0 = time.time(); section("downloads", dl); print(f"downloads_s={time.time()-t0:.0f}", flush=True)
 run("build_cfg", ["cmake", "-S", ".", "-B", "build", "-G", "Ninja",
                   "-DCMAKE_BUILD_TYPE=Release", "-DTINTERO_ENABLE_CUDA=ON",
                   "-DCMAKE_CUDA_ARCHITECTURES=89-real", "-DTINTERO_BUILD_TESTS=OFF"], timeout=600)
@@ -79,6 +102,12 @@ BASE = dict(os.environ,
             TINTERO_QWEN4_LAZY_AFTER_PREFILL="0", TINTERO_QWEN4_PLE_READ_AHEAD="1")
 
 def bench(name, extra_env, args, timeout=1500, base=None):
+    if not os.path.exists(f"{ROOT}/build/tintero"):
+        skip(name, "build/tintero missing (build failed earlier)")
+        return []
+    if not os.path.exists(f"{ROOT}/{MODEL}"):
+        skip(name, f"{MODEL} missing (download failed earlier)")
+        return []
     env = dict(base or BASE); env.update(extra_env)
     rc, out, err = run(name, [sys.executable, "tools/qwen4_mtp_bench.py", "./build/tintero", MODEL] + args,
                        env=env, timeout=timeout)
@@ -88,7 +117,7 @@ def bench(name, extra_env, args, timeout=1500, base=None):
         if line.startswith("{"):
             try: rows.append(json.loads(line))
             except Exception: pass
-    summary[name]["rows"] = [
+    summary.setdefault(name, {})["rows"] = [
         {k: r.get(k) for k in ("prompt", "repeat", "mode", "steps", "prompt_tokens",
                                "prompt_ms", "decode_ms", "tok_s", "first_mismatch",
                                "finish_matches", "reused", "tokens")} for r in rows]
@@ -100,6 +129,7 @@ run("doctor_fetch", ["git", "fetch", "--quiet", "https://github.com/nicogarrr/ti
 run("doctor_cherrypick", ["git", "cherry-pick", "--no-commit", "3047439c08887b01177a57189a809d7bc865839a"],
     timeout=120)
 run("doctor_diffstat", ["git", "diff", "--cached", "--stat"], timeout=60)
+run("doctor_help", [sys.executable, "tintero.py", "doctor", "--help"], timeout=120)
 run("doctor_tests", [sys.executable, "-m", "pytest", "serve/test_doctor.py", "-q"], timeout=900)
 run("doctor_reset", ["git", "reset", "--hard", "--quiet", "6507fcb86cc20f6a176b0fbfa422681dcd79008a"],
     timeout=120)
@@ -193,6 +223,9 @@ summary["logits"] = logits_res
 for name, extra, widths in [
         ("batch-mtp-w48", {}, ["4", "8"]),
         ("batch-mtp-w4-verify", {"TINTERO_QWEN4_VERIFY_DECODE_MATH": "1"}, ["4"])]:
+    if not os.path.exists(f"{ROOT}/build/tintero") or not os.path.exists(f"{ROOT}/{MODEL}"):
+        skip(name, "build/tintero or model missing (earlier failure)")
+        continue
     env = dict(BASE, TINTERO_QWEN4_PREFILL_CHUNK="1024"); env.update(extra)
     run(name, [sys.executable, "tools/qwen4_batch_bench.py", "--engine", "./build/tintero",
                "--model", MODEL, "--mtp", "--tokens", "128", "--context", "8192",
@@ -221,15 +254,26 @@ preset = {"backend": "cuda", "exe": "build/tintero",
           "env": {"TINTERO_QWEN4_KV_Q8": "1", "TINTERO_QWEN4_MTP": "0",
                   "TINTERO_QWEN4_PREFILL_CHUNK": "1024", "TINTERO_QWEN4_PREFIX": "1",
                   "TINTERO_QWEN4_PREFIX_TRIM": "1"}}
-os.makedirs(f"{ROOT}/docs/qwen38", exist_ok=True)
-with open(f"{ROOT}/docs/qwen38/cuda-24gb-q4-k-m.json", "w") as f:
-    json.dump(preset, f)
+try:
+    os.makedirs(f"{ROOT}/docs/qwen38", exist_ok=True)
+    with open(f"{ROOT}/docs/qwen38/cuda-24gb-q4-k-m.json", "w") as f:
+        json.dump(preset, f)
+except Exception as e:
+    summary["qwen38_preset_error"] = repr(e)
+    print("Q38_PRESET_ERROR", repr(e), flush=True)
 
 peak["mib"] = 0
-srv = subprocess.Popen(["./tintero.sh", "--config", "docs/qwen38/cuda-24gb-q4-k-m.json"],
-                       cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 q38 = {"prompts": []}
+srv = None
 try:
+    srv = subprocess.Popen(["./tintero.sh", "--config", "docs/qwen38/cuda-24gb-q4-k-m.json"],
+                           cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+except Exception as e:
+    q38["server_error"] = repr(e)
+    print("Q38_SERVER_ERROR", repr(e), flush=True)
+try:
+    if srv is None:
+        raise RuntimeError(q38.get("server_error", "server not started"))
     deadline = time.time() + 600
     up = False
     while time.time() < deadline:
@@ -252,56 +296,117 @@ try:
             req = urllib.request.Request("http://127.0.0.1:8085/v1/chat/completions",
                                          data=body, headers={"Content-Type": "application/json"})
             t0 = time.time()
-            with urllib.request.urlopen(req, timeout=600) as r:
-                resp = json.load(r)
-            el = time.time() - t0
-            usage = resp.get("usage", {})
-            text = resp["choices"][0]["message"]["content"]
-            ct = usage.get("completion_tokens", 0)
-            q38["prompts"].append({"prompt": prompt, "elapsed_s": round(el, 2),
-                                   "completion_tokens": ct,
-                                   "tok_s_wall": round(ct / el, 1) if el else None,
-                                   "text_head": text[:300]})
-            print("Q38", prompt, el, ct, text[:200], flush=True)
+            try:
+                with urllib.request.urlopen(req, timeout=600) as r:
+                    resp = json.load(r)
+                el = time.time() - t0
+                usage = resp.get("usage", {})
+                text = resp["choices"][0]["message"]["content"]
+                ct = usage.get("completion_tokens", 0)
+                q38["prompts"].append({"prompt": prompt, "elapsed_s": round(el, 2),
+                                       "completion_tokens": ct,
+                                       "tok_s_wall": round(ct / el, 1) if el else None,
+                                       "text_head": text[:300]})
+                print("Q38", prompt, el, ct, text[:200], flush=True)
+            except Exception as e:
+                q38["prompts"].append({"prompt": prompt, "error": repr(e)})
+                print("Q38_PROMPT_ERROR", prompt, repr(e), flush=True)
+except Exception as e:
+    q38.setdefault("error", repr(e))
+    print("Q38_ERROR", repr(e), " (continuing)", flush=True)
 finally:
-    srv.terminate()
-    try:
-        out, _ = srv.communicate(timeout=30)
-    except Exception:
-        srv.kill(); out, _ = srv.communicate()
+    out = ""
+    if srv is not None:
+        try:
+            srv.terminate()
+            out, _ = srv.communicate(timeout=30)
+        except Exception:
+            try:
+                srv.kill(); out, _ = srv.communicate(timeout=30)
+            except Exception:
+                out = ""
     q38["vram_peak_mib"] = peak["mib"]
     q38["server_log_tail"] = (out or "")[-4000:]
     print("Q38_LOG_TAIL:", q38["server_log_tail"], flush=True)
 summary["qwen38"] = q38
 
 
-# --- 5) preset L4 candidate vs native via doctor (server level) ---
-native = json.load(open(f"{ROOT}/docs/qwen4/native-iq3-xxs.json"))
-cand = json.loads(json.dumps(native))
-cand["env"].update({"TINTERO_QWEN4_PREFILL_CHUNK": "2048", "TINTERO_QWEN4_MTP_STEPS": "4",
-                    "TINTERO_QWEN4_MTP_MIN_P": "0.55"})
-cand["env"].pop("TINTERO_QWEN4_KV_Q8", None)
-cand["env"]["TINTERO_QWEN4_KV"] = "k8v4"
-os.makedirs("/content/preset", exist_ok=True)
-json.dump(native, open("/content/preset/native.json", "w"))
-json.dump(cand, open("/content/preset/candidate.json", "w"))
-summary["candidate_preset"] = cand
-for name in ("native", "candidate"):
-    run(f"doctor-{name}", [sys.executable, "tintero.py", "doctor", "--config",
-                           f"/content/preset/{name}.json", "--model", MODEL,
-                           "--depths", "8k,32k", "--gen", "128", "--repeats", "2",
-                           "--out", f"/content/preset/doctor-{name}"], timeout=1200)
+# --- 5) preset L4 candidate vs native via doctor (managed server, free port) ---
+# Upstream doctor --config launches its own temporary server on a free loopback
+# port; it needs cwd/exe/model resolvable, so pin cwd=ROOT and absolute model.
+def preset_doctor():
+    native = json.load(open(f"{ROOT}/docs/qwen4/native-iq3-xxs.json"))
+    cand = json.loads(json.dumps(native))
+    cand["env"].update({"TINTERO_QWEN4_PREFILL_CHUNK": "2048", "TINTERO_QWEN4_MTP_STEPS": "4",
+                        "TINTERO_QWEN4_MTP_MIN_P": "0.55"})
+    cand["env"].pop("TINTERO_QWEN4_KV_Q8", None)
+    cand["env"]["TINTERO_QWEN4_KV"] = "k8v4"
+    for cfg in (native, cand):
+        cfg["cwd"] = ROOT
+        cfg["exe"] = f"{ROOT}/build/tintero"
+        cfg["args"] = ["--model", f"{ROOT}/{MODEL}", "--max-context", "131072"]
+    os.makedirs("/content/preset", exist_ok=True)
+    json.dump(native, open("/content/preset/native.json", "w"))
+    json.dump(cand, open("/content/preset/candidate.json", "w"))
+    summary["candidate_preset"] = cand
+    for name in ("native", "candidate"):
+        if not os.path.exists(f"{ROOT}/build/tintero"):
+            skip(f"doctor-{name}", "build/tintero missing (build failed earlier)")
+            continue
+        if not os.path.exists(f"{ROOT}/{MODEL}"):
+            skip(f"doctor-{name}", f"{MODEL} missing (download failed earlier)")
+            continue
+        run(f"doctor-{name}", [sys.executable, "tintero.py", "doctor", "--config",
+                               f"/content/preset/{name}.json", "--model", f"{ROOT}/{MODEL}",
+                               "--depths", "8k,32k", "--gen", "128", "--repeats", "2",
+                               "--startup-timeout", "600", "--timeout", "600",
+                               "--out", f"/content/preset/doctor-{name}"], timeout=1800)
+        try:
+            rep = json.load(open(f"/content/preset/doctor-{name}.json"))
+            summary[f"doctor-{name}"]["report_keys"] = list(rep.keys())
+            summary[f"doctor-{name}"]["report"] = json.dumps(rep)[:12000]
+        except Exception as e:
+            summary[f"doctor-{name}"]["report_error"] = repr(e)
+
+section("preset_doctor", preset_doctor)
+
+# --- 6) chained prefix-windows A/B in the same session (reuses build+model) ---
+def prefix_windows():
+    dst = "/content/prefix_windows_l4.py"
+    url = "https://raw.githubusercontent.com/nicogarrr/tintero/muse/cierre-full/prefix_windows_l4.py"
     try:
-        rep = json.load(open(f"/content/preset/doctor-{name}.json"))
-        summary[f"doctor-{name}"]["report_keys"] = list(rep.keys())
-        summary[f"doctor-{name}"]["report"] = json.dumps(rep)[:12000]
+        urllib.request.urlretrieve(url, dst)
+        print("PREFIX_WINDOWS_FETCHED", url, os.path.getsize(dst), flush=True)
     except Exception as e:
-        summary[f"doctor-{name}"]["report_error"] = repr(e)
+        summary["prefix_windows_fetch_error"] = repr(e)
+        print("PREFIX_WINDOWS_FETCH_ERROR", repr(e), flush=True)
+    if not os.path.exists(dst):
+        skip("prefix-windows", "prefix_windows_l4.py not fetched and not present")
+        return
+    rc, out, err = run("prefix-windows", [sys.executable, dst],
+                       cwd="/content", timeout=7200, tail=20000)
+    summary["prefix-windows"]["done_marker"] = "PREFIX_WINDOWS_DONE" in out
+    try:
+        pw = json.load(open("/content/prefix-windows-summary.json"))
+        summary["prefix-windows"]["verdict"] = pw.get("verdict")
+        summary["prefix-windows"]["stats"] = pw.get("stats")
+        summary["prefix-windows"]["tokens_identical"] = pw.get("tokens_identical_before_after")
+        print("PREFIX_WINDOWS_VERDICT", json.dumps(pw.get("verdict")), flush=True)
+    except Exception as e:
+        summary["prefix-windows"]["summary_error"] = repr(e)
+
+section("prefix_windows", prefix_windows)
 
 peak["stop"] = True
-with open("/content/cierre2-summary.json", "w") as f:
-    json.dump(summary, f)
+try:
+    with open("/content/cierre2-summary.json", "w") as f:
+        json.dump(summary, f)
+except Exception as e:
+    print("SUMMARY_WRITE_ERROR", repr(e), flush=True)
+compact = {k: ({kk: vv for kk, vv in v.items()
+                if kk not in ("stdout_tail", "stderr_tail")} if isinstance(v, dict) else v)
+           for k, v in summary.items()}
 print("\n=== SUMMARY_JSON_BEGIN ===")
-print(json.dumps(summary)[:58000])
+print(json.dumps(compact)[:58000])
 print("=== SUMMARY_JSON_END ===")
 print("CIERRE2_DONE", flush=True)
