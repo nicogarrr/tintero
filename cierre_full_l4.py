@@ -90,10 +90,31 @@ def dl():
         os.symlink("ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf", link)
 
 t0 = time.time(); section("downloads", dl); print(f"downloads_s={time.time()-t0:.0f}", flush=True)
+# Toolchain: fresh Colab VMs may lack ninja/g++/cmake (build_cfg failed rc=1
+# with CMAKE_CXX_COMPILER not set). Install before configuring, never abort.
+run("toolchain_apt", ["bash", "-lc",
+    "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "
+    "ninja-build g++ cmake ccache >/dev/null 2>&1; "
+    "which ninja g++ cmake; ninja --version; g++ --version | head -1; cmake --version | head -1"],
+    cwd="/content", timeout=900)
+run("toolchain_pip", [sys.executable, "-m", "pip", "install", "-q", "ninja", "cmake"],
+    cwd="/content", timeout=300)
+try:
+    _cc = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+        text=True, timeout=30).strip().splitlines()[0].strip()
+    ARCH = _cc.replace(".", "") + "-real"
+except Exception:
+    ARCH = "89-real"
+print("CUDA_ARCH", ARCH, flush=True)
+summary["cuda_arch"] = ARCH
 run("build_cfg", ["cmake", "-S", ".", "-B", "build", "-G", "Ninja",
                   "-DCMAKE_BUILD_TYPE=Release", "-DTINTERO_ENABLE_CUDA=ON",
-                  "-DCMAKE_CUDA_ARCHITECTURES=89-real", "-DTINTERO_BUILD_TESTS=OFF"], timeout=600)
+                  f"-DCMAKE_CUDA_ARCHITECTURES={ARCH}", "-DTINTERO_BUILD_TESTS=OFF"], timeout=600)
 run("build", ["cmake", "--build", "build", "--target", "tintero", "-j", str(os.cpu_count())], timeout=1800)
+summary["build_exists"] = os.path.exists(f"{ROOT}/build/tintero")
+print("BUILD_EXISTS", summary["build_exists"], flush=True)
+run("build_ls", ["ls", "-lh", "build/tintero"], timeout=60)
 
 MODEL = "models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
 BASE = dict(os.environ,
