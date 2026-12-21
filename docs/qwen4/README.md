@@ -333,7 +333,7 @@ By default, the benchmark starts a fresh process for the reference with MTP disa
 
 On an L4 with 10,600 MiB free, both draft lengths reproduced all 256 reference IDs on a code continuation. On a prose continuation they agreed with each other but diverged from the reference at token 13 in both repetitions. Agreement between draft lengths alone does not establish parity with single-token decoding.
 
-For a closer comparison, set `TINTERO_QWEN4_VERIFY_DECODE_MATH=1` on the same command. This opt-in mode uses the single-token projection arithmetic and split-KV reduction order during single-request MTP and DFlash2 verification with up to seven draft tokens. It keeps expert grouping and CUDA graph replay. It does not change the preset.
+For a closer comparison, add `--exact-verify` to the same command (or set `TINTERO_QWEN4_VERIFY_DECODE_MATH=1`; `--no-exact-verify` forces the fast path). This opt-in mode uses the single-token projection arithmetic and split-KV reduction order during single-request MTP and DFlash2 verification with up to seven draft tokens. It keeps expert grouping and CUDA graph replay. It does not change the preset. Every JSONL row records the effective mode as `verify_decode_math`, so a sweep cannot silently inherit it from the environment. Without it, multi-row verification quantizes activations to Q8_1 where single-token decoding does not, so greedy IDs can diverge from the one-row reference at near-tie logits even when verification is internally consistent; use `--serial-verify` to check that consistency and `--exact-verify` to check parity with single-token decoding. The two options cannot be combined.
 
 On the same two short prompts, five-step MTP with this option matched all 256 IDs twice per prompt. For the first 64 steps of the prose example, a separate run with full logits instead of the top-20 shortlist matched all 248,320 logits per step bit for bit. Mean greedy decode rates in tokens/s over two runs on the L4 were
 
@@ -360,6 +360,25 @@ python3 tools/qwen4_mtp_bench.py "$engine" "$model" --steps 5 --sampled --serial
 ```
 
 On an L4 starting with 10,600 MiB free, fast MTP5 matched the serial verification reference for 24 responses of 256 tokens each. The four sampled prompts covered Python, English prose, Spanish and Rust. The Python and English prompts also ran greedy. DFlash2 with three and five proposals matched on greedy requests. For sampling, coupling matched all 16 fast-mode responses tested, with a speed cost on prose. The uncoupled sampler matched none of 32 sampled responses. On the first 60 teacher-forced positions after the initial output of each of four prompts, verification widths 2, 4 and 6 gave identical full logits. Mean KL divergence from the original single-row distribution to the fast distribution was 0.00392 nats per position. Ten of 240 positions changed the top candidate.
+
+#### Comparing a single change to the coding preset
+
+Run the native benchmark with the IQ3_XXS model and embedded MTP. Use one of `--steps`, `--min-p` or `--suffix-cap` with `--coding-ab`. The latter two control draft confidence and the maximum number of suffix proposals. The target samples at temperature 1, top-p 0.95 and top-k 20 throughout.
+
+```sh
+python3 tools/qwen4_mtp_bench.py "$engine" "$model" --coding-ab --steps 4 --code-suite --seed 307 --repeat 1 --prime-drafts > code.jsonl 2> code.log
+python3 tools/qwen4_mtp_bench.py "$engine" "$model" --coding-ab --suffix-cap 15 --edit-tokens 8192 --length 512 --seed 73 --repeat 2 > edit.jsonl 2> edit.log
+```
+
+The benchmark reads [the coding preset](native-iq3-xxs-code.json) and uses four fresh processes in order. The serial reference uses verification arithmetic. The next three run the preset, the candidate and the preset again. Each starts with the same expert profile or none. Prefix reuse is enabled within each process and disk persistence is disabled. Optional draft warmups run in separate processes after the reference. Keep other environment overrides fixed and record the engine revision, model and device.
+
+Each JSONL row identifies its `arm`. Check `experts_vram`, `experts_ram` and `experts_disk` for changes in initial placement. The engine reports decode expert `hits` and `lookups`, plus `upload_mib` and `disk_mib` for the whole request. Look for `CODING_AB` in stderr for the three rates in run order. Each repeat gets its own summary. Pooled throughput divides total decode steps by total decode time. The median gives each request equal weight. Both include thinking. Compare `edit_file_ms` separately for edits.
+
+`control_drift_pct` gives the percentage change in pooled throughput from the first control to the last. `decode_vs_faster_control_pct` compares the candidate with the faster control. A large swing between controls warrants a rerun under steadier conditions.
+
+A mismatch in IDs or finish reason against serial, a missing edit, a wrong workspace answer or different prefix reuse across the three timed runs invalidates the comparison. A valid slower result still exits successfully. Repeat with independent seeds before treating a small lead over both controls as a gain. Check quality with held-out perplexity and KL divergence separately.
+
+For long tool turns, replace `--code-suite` with `--agent-tokens 32768 --length 1024`. For retrieval, use `--workspace-tokens 65536` and then `--workspace-tokens 130048` in separate runs with `--context 131072 --length 1024`. This checks the three changing constants at 10%, 50% and 90% depth. Inspect `reused` to distinguish a fresh read from a resumed turn.
 
 #### Generating code from scratch
 
