@@ -10,8 +10,10 @@ IK2_KV=fp4-global python3 tools/ik2_bench.py --report \
   --engine ./build/tintero --model ./models/Inkling-2-Mini-IQ4_NL.gguf \
   --gpu 'RTX 3090 24 GB' --backend CUDA --model-quant 'Inkling 2 Mini IQ4_NL' \
   --revision "$(git rev-parse HEAD)" --tokens /tmp/tintero-bench-tokens.txt \
-  --depths 512,4096 --ctx 8192 --chunk 128 --gen 129 --repeats 3 > speed-report.md
+  --depths 512,4096 --ctx 8192 --chunk 1024 --gen 129 --repeats 3 > speed-report.md
 ```
+
+Use `--chunk 1024` (or the chunk your preset ships) and state it in the report: chunk size moves prefill a lot and decode not at all. On an RTX 3090 24 GB, `--chunk 128` cut prefill by 2.0–3.7x versus 1024 (2.4–3.7x with IQ4_NL, 2.0–3.0x with DFlash2, worst at 4,096 tokens) and left decode unchanged; see the [RTX 3090 measurements](PRESETS.md#rtx-3090-24-gb-linux-cuda-132). Rows measured with different chunk sizes are not comparable.
 
 Open a **Speed report** issue and paste the table from `speed-report.md` along with the command you ran. Include your driver and CUDA or ROCm version, KV format and any other engine settings you changed. If you use a different token file, include its token IDs so others can repeat the run.
 
