@@ -158,6 +158,11 @@ for line in sys.stdin:
             env = launch.call_args.kwargs["env"]
             self.assertEqual(env["TINTERO_QWEN4_PREFIX"], "1")
             self.assertEqual(env["TINTERO_QWEN4_PREFIX_TRIM"], "1")
+            self.assertEqual(env["TINTERO_QWEN4_PREFIX_WINDOWS"], "3")
+            self.assertEqual(env["TINTERO_QWEN4_PREFIX_BRANCH"], "1")
+            self.assertEqual(env["TINTERO_QWEN4_PREFIX_SPREAD"], "1")
+            q4ks = json.loads((ROOT / "docs/qwen4/native-q4-k-s.json").read_text())
+            self.assertEqual(q4ks["env"], json.loads(preset.read_text())["env"])
             args = launch.call_args.args[1]
             context = int(args[args.index("--max-context") + 1])
             engine = MagicMock(max_context=context, info={"engine_kind": "qwen4"})
@@ -180,9 +185,6 @@ for line in sys.stdin:
             "TINTERO_QWEN4_DRAFT_FIFO": "8192",
             "TINTERO_QWEN4_SUFFIX_EDIT": "1",
             "TINTERO_QWEN4_SUFFIX_STATE_ONLY": "1",
-            "TINTERO_QWEN4_PREFIX_WINDOWS": "3",
-            "TINTERO_QWEN4_PREFIX_BRANCH": "1",
-            "TINTERO_QWEN4_PREFIX_SPREAD": "1",
         }
         env = server.child_env(coding)
         table = ROOT / env["TINTERO_QWEN4_DRAFT_VOCAB_FILE"]
